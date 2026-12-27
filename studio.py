@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qs
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
@@ -132,9 +132,66 @@ def fetch_public_video(url, target):
     raise ValueError("직접 다운로드할 수 있는 영상 링크가 필요합니다.")
 
 
+def youtube_id(url):
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if host not in ("www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"):
+        return None
+    parts = parsed.path.strip("/").split("/")
+    if host == "youtu.be" and len(parts) == 1:
+        video_id = parts[0]
+    elif parsed.path == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    elif len(parts) == 2 and parts[0] in ("shorts", "embed", "live"):
+        video_id = parts[1]
+    else:
+        video_id = ""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+        raise ValueError("재생목록이나 채널 대신 개별 YouTube 영상 주소를 입력해 주세요.")
+    return video_id
+
+
+def youtube_source(video_id, folder):
+    bundled = ROOT / ".runtime" / "yt-dlp"
+    tool = shutil.which("yt-dlp") or (str(bundled) if bundled.is_file() else None)
+    if not tool:
+        raise ValueError("YouTube 처리 도구가 없습니다. README의 로컬 설치 방법을 확인해 주세요.")
+    node = shutil.which("node")
+    if not node and Path("/opt/homebrew/bin/node").is_file():
+        node = "/opt/homebrew/bin/node"
+    runtime = ["--js-runtimes", "node:" + node] if node else []
+    # Only pass a reconstructed watch URL to the YouTube extractor.
+    args = [tool, "--ignore-config", "--no-playlist", "--no-cache-dir", "--no-progress",
+            "--socket-timeout", "20", "--retries", "2", "--max-filesize", "96M",
+            "--match-filter", "!is_live", "--ffmpeg-location", str(Path(FF).resolve().parent),
+            *runtime, "-f", "b[height<=720][protocol=https]/bv[height<=720][protocol=https]+ba[protocol=https]",
+            "--merge-output-format", "mkv", "-o", "youtube.%(ext)s", "--",
+            "https://www.youtube.com/watch?v=" + video_id]
+    try:
+        result = subprocess.run(args, cwd=folder, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        raise ValueError("YouTube에서 영상을 받는 시간이 초과됐습니다. 잠시 후 다시 시도해 주세요.")
+    media_files = [p for p in folder.glob("youtube.*") if p.suffix in (".mp4", ".mkv", ".webm")
+                   and p.name.count(".") == 1 and p.stat().st_size > 0]
+    if result.returncode or len(media_files) != 1:
+        reason = result.stderr.lower()
+        if any(msg in reason for msg in ("not a bot", "sign in", "403", "429")):
+            raise ValueError("YouTube가 이 연결의 다운로드를 제한했습니다. 사용 권한이 있는 원본 파일을 업로드해 주세요.")
+        if "private" in reason or "unavailable" in reason or "removed" in reason:
+            raise ValueError("이 YouTube 영상은 공개 재생할 수 없습니다. 주소와 공개 상태를 확인해 주세요.")
+        raise ValueError("YouTube 영상을 받지 못했습니다. 라이브가 끝난 공개 영상이나 96 MiB 이하의 원본 파일을 사용해 주세요.")
+    path = media_files[0]
+    if path.stat().st_size > 96 * 1024 * 1024:
+        raise ValueError("영상이 96 MiB를 초과합니다. 짧게 자른 파일을 업로드해 주세요.")
+    return path
+
+
 def acquire(url, folder):
     if urlparse(url).scheme not in ("https", "http"):
         raise ValueError("http 또는 https 영상 주소를 입력해 주세요.")
+    video_id = youtube_id(url)
+    if video_id:
+        return youtube_source(video_id, folder)
     target = folder / "source"
     if os.environ.get("PUBLIC_ORIGIN"):
         return fetch_public_video(url, target)

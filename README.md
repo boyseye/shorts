@@ -30,4 +30,4 @@ python3 studio.py
 docker run --rm -p 127.0.0.1:8766:8766 -e PUBLIC_ORIGIN=https://shorts.example.com cutroom
 ```
 
-기본 이미지에는 FFmpeg와 한글 폰트가 포함됩니다. 파일 업로드, 직접 영상 URL, SRT 자막을 지원합니다.
+기본 이미지에는 FFmpeg, 한글 폰트, yt-dlp와 Node.js가 포함됩니다. 파일 업로드, 직접 영상 URL, 공개 YouTube 시청·쇼츠·공유 링크와 SRT 자막을 지원합니다. macOS에서 새로 설치할 때는 `brew install yt-dlp node ffmpeg`로 도구를 설치하세요. YouTube가 서버의 다운로드를 제한하는 영상은 원본 파일 업로드를 이용하세요.
