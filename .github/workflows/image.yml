@@ -1,0 +1,45 @@
+name: Build and test Cutroom
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      IMAGE: shorts:${{ github.sha }}
+      ORIGIN: https://shorts.lakeview.ai.kr
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Verify upload and MP4 output
+        run: |
+          docker run -d --name shorts-test -p 127.0.0.1:18766:8766 -e PUBLIC_ORIGIN="$ORIGIN" "$IMAGE"
+          base=http://127.0.0.1:18766
+          curl --retry 8 --retry-all-errors -fsS "$base/" | cmp - studio.html
+          docker exec shorts-test ffmpeg -v error -f lavfi -i testsrc2=s=120x90:r=10 -t 2 -c:v libx264 /tmp/sample.mp4
+          docker cp shorts-test:/tmp/sample.mp4 /tmp/sample.mp4
+          job=$(curl -fsS -H "Origin: $ORIGIN" -F video=@/tmp/sample.mp4 -F count=1 "$base/jobs" | jq -er .id)
+          for attempt in {1..60}; do
+            result=$(curl -fsS "$base/jobs/$job")
+            if jq -e .done <<<"$result"; then break; fi
+            sleep 1
+          done
+          file=$(jq -er 'select(.done and (.error == null)) | .files[0]' <<<"$result")
+          curl -fsS "$base/files/$job/$file" -o /tmp/short.mp4
+          docker cp /tmp/short.mp4 shorts-test:/tmp/check.mp4
+          docker exec shorts-test ffprobe -v error -show_entries stream=width,height -of csv=p=0 /tmp/check.mp4 | grep -Fx '720,1280'
+      - name: Export tested image
+        run: docker save "$IMAGE" | gzip -1 > shorts-image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shorts-arm64-${{ github.sha }}
+          path: shorts-image.tar.gz
+          compression-level: 0
+          retention-days: 14

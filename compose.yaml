@@ -1,0 +1,12 @@
+services:
+  shorts:
+    image: ${SHORTS_IMAGE:?Set SHORTS_IMAGE to the tested image tag}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SHORTS_PORT:-18766}:8766"
+    environment:
+      PUBLIC_ORIGIN: https://shorts.lakeview.ai.kr
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    pids_limit: 256
