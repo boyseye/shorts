@@ -2,6 +2,9 @@
 import argparse
 import cgi
 import json
+import ipaddress
+import socket
+import time
 import math
 import os
 from pathlib import Path
@@ -12,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
@@ -23,6 +26,10 @@ STORE = None
 
 
 def ff(args, cwd=None, check=True):
+    args = list(args)
+    for i in reversed(range(len(args))):
+        if args[i] == "-protocol_whitelist":
+            args[i:i] = ["-format_whitelist", "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg"]
     result = subprocess.run([FF, "-nostdin", "-hide_banner", *args], cwd=cwd,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=3600)
     log = result.stderr.decode(errors="replace")
@@ -95,10 +102,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text(header + "".join(events), encoding="utf-8")
 
 
+def fetch_public_video(url, target):
+    # Resolve and pin each hop so an external link cannot reach Lakeview's private services.
+    for _ in range(6):
+        parts = urlparse(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username
+                or parts.password or parts.port not in (None, 80, 443)):
+            raise ValueError("공개 HTTP(S) 영상 주소를 입력해 주세요.")
+        host = parts.hostname.encode("idna").decode()
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        addresses = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        ip = addresses[0][4][0]
+        if not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast:
+            raise ValueError("인터넷에 공개된 영상 주소가 필요합니다.")
+        result = subprocess.run(["curl", "--disable", "--silent", "--show-error", "--fail",
+            "--globoff", "--noproxy", "*", "--proto", "=https,http", "--resolve",
+            f"{host}:{port}:{ip}", "--connect-timeout", "10", "--max-time", "180",
+            "--max-filesize", str(96*1024*1024), "--output", str(target),
+            "--write-out", "%{http_code}\n%{redirect_url}", "--", url],
+            capture_output=True, timeout=190)
+        code, _, location = result.stdout.decode().partition("\n")
+        if result.returncode:
+            raise ValueError("영상 URL에서 파일을 다운로드할 수 없습니다.")
+        if code.startswith("2"):
+            return target
+        if not (code.startswith("3") and location):
+            break
+        url = urljoin(url, location)
+    raise ValueError("직접 다운로드할 수 있는 영상 링크가 필요합니다.")
+
+
 def acquire(url, folder):
     if urlparse(url).scheme not in ("https", "http"):
         raise ValueError("http 또는 https 영상 주소를 입력해 주세요.")
     target = folder / "source"
+    if os.environ.get("PUBLIC_ORIGIN"):
+        return fetch_public_video(url, target)
     with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=40) as response:
         if "html" not in response.headers.get("Content-Type", "").lower():
             with target.open("wb") as out:
@@ -158,6 +197,10 @@ def render(folder, job, url, count, reaction):
     except Exception as exc:
         job["error"] = str(exc) if isinstance(exc, ValueError) else "영상이나 처리 도구를 불러오지 못했습니다. 파일 입력 및 설치 상태를 확인해 주세요."
     finally:
+        for item in folder.iterdir():
+            if item.name not in job["files"]:
+                item.unlink(missing_ok=True)
+        job["finished"] = time.time()
         job["done"] = True
         POOL.release()
 
@@ -195,11 +238,18 @@ class Handler(BaseHTTPRequestHandler):
             origins = [os.environ["PUBLIC_ORIGIN"].rstrip("/")]
         if self.path != "/jobs" or self.headers.get("Origin") not in origins:
             return self.send_error(403)
+        length = self.headers.get("Content-Length", "")
+        if not length.isdecimal() or int(length) > 96 * 1024 * 1024:
+            return self.reply({"error":"업로드 전체 크기를 96 MiB 이하로 줄여 주세요."},413)
         if not POOL.acquire(blocking=False):
             return self.reply({"error":"현재 편집을 마친 뒤 다시 시도해 주세요."},409)
         key = secrets.token_hex(12)
         folder = STORE / key
         try:
+            for old_key, old_job in list(JOBS.items()):
+                if old_job.get("finished", float("inf")) < time.time() - 3600:
+                    JOBS.pop(old_key, None)
+                    shutil.rmtree(STORE / old_key, ignore_errors=True)
             form = cgi.FieldStorage(fp=self.rfile, headers=self.headers, environ={"REQUEST_METHOD":"POST"})
             count = int(form.getfirst("count","0"))
             if not 0 <= count <= 30:
